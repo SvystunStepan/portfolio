@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="uk">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Облік газу по фото</title>
+  <script src="https://cdn.jsdelivr.net/npm/exif-js"></script>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 820px;
+      margin: 24px auto;
+      padding: 0 16px;
+      background: #f6f7f9;
+      color: #1f2937;
+    }
+
+    .card {
+      background: #fff;
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, .08);
+    }
+
+    .row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+
+    label {
+      display: flex;
+      flex-direction: column;
+      font-size: 13px;
+      gap: 4px;
+      flex: 1;
+      min-width: 170px;
+    }
+
+    input,
+    button {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      font-size: 15px;
+    }
+
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    button.secondary {
+      background: #e2e8f0;
+      color: #1e293b;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+
+    th,
+    td {
+      padding: 8px 10px;
+      border-bottom: 1px solid #e5e7eb;
+      text-align: left;
+    }
+
+    th {
+      background: #f8fafc;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+    }
+
+    .stat-box {
+      background: #eff6ff;
+      padding: 12px;
+      border-radius: 10px;
+    }
+
+    .stat-val {
+      font-size: 20px;
+      font-weight: 700;
+      color: #1d4ed8;
+    }
+
+    img {
+      max-height: 180px;
+      border-radius: 8px;
+      margin-top: 10px;
+      display: none;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>🔥 Облік витрат газу по фото</h2>
+
+  <div class="card">
+    <input type="file" id="photoInput" accept="image/*" capture="environment" />
+    <img id="preview" alt="Прев'ю лічильника" />
+
+    <div class="row">
+      <label>
+        Дата і час заміру
+        <input type="datetime-local" id="dtInput" />
+      </label>
+      <label>
+        Показник лічильника (м³)
+        <input type="number" step="0.001" id="readingInput" placeholder="Наприклад: 1452.38" />
+      </label>
+    </div>
+
+    <div class="row">
+      <button id="recognizeBtn" type="button">Розпізнати з фото</button>
+      <button id="addBtn" type="button">Зберегти в таблицю</button>
+      <button id="exportBtn" type="button" class="secondary">Завантажити CSV</button>
+    </div>
+    <p id="status" style="margin-top:10px; font-size:14px; color:#475569;"></p>
+  </div>
+
+  <div class="card">
+    <div class="stats" id="statsBox"></div>
+  </div>
+
+  <div class="card" style="overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Дата й час</th>
+          <th>Показник (м³)</th>
+          <th>Витрата (м³)</th>
+          <th>Годин</th>
+          <th>м³/год</th>
+          <th>Прогноз / доба</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const GEMINI_API_KEY = "AQ.Ab8RN6Iu_JBT8NzXYRj58pHx4yrvKMwW5qKMxIkCULfnb6wmYg";
+    const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxfTjTYVUfdCYzqfSpMtB5UB23i9E6b-xzXfKbDSSz14okzryQ05MJqmsemB23jvn9s/exec";
+    let currentBase64 = null;
+    let currentMime = "image/jpeg";
+    let rowsCache = [];
+
+    const toLocalInputValue = (d) => {
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+
+    const normalizeDt = (raw) => {
+      if (!raw) return "";
+      const str = String(raw).trim();
+      if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(str)) {
+        return str.slice(0, 16);
+      }
+      const parsed = new Date(str);
+      if (!Number.isNaN(parsed.getTime())) {
+        return toLocalInputValue(parsed);
+      }
+      return str;
+    };
+
+    const parseExifDate = (exifStr) => {
+      const m = /^(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2})/.exec(exifStr || "");
+      if (!m) return null;
+      return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`;
+    };
+
+    document.getElementById("dtInput").value = toLocalInputValue(new Date());
+
+    document.getElementById("photoInput").addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      currentMime = file.type || "image/jpeg";
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = reader.result;
+        currentBase64 = dataUrl.split(",")[1];
+        const img = document.getElementById("preview");
+        img.src = dataUrl;
+        img.style.display = "block";
+
+        EXIF.getData(file, function () {
+          const exifDate = EXIF.getTag(this, "DateTimeOriginal") || EXIF.getTag(this, "DateTime");
+          const formatted = parseExifDate(exifDate);
+          if (formatted) {
+            document.getElementById("dtInput").value = formatted;
+            document.getElementById("status").textContent = "Дата зчитана з EXIF фото.";
+          } else {
+            document.getElementById("dtInput").value = toLocalInputValue(new Date());
+            document.getElementById("status").textContent = "EXIF-дати немає — підставлено поточний час.";
+          }
+        });
+      };
+      reader.readAsDataURL(file);
+    });
+
+    document.getElementById("recognizeBtn").addEventListener("click", async () => {
+      if (!currentBase64) {
+        alert("Спочатку оберіть фото лічильника.");
+        return;
+      }
+      const status = document.getElementById("status");
+      status.textContent = "Розпізнаю показник...";
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{
+                parts: [
+                  { inline_data: { mime_type: currentMime, data: currentBase64 } },
+                  { text: "Зчитай показник газового лічильника в кубометрах (цілу і дробову частини). Поверни ТІЛЬКИ одне число через крапку, наприклад 1452.38. Якщо не видно — поверни -1." }
+                ]
+              }]
+            })
+          }
+        );
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim().replace(",", ".") || "";
+        const val = parseFloat(text);
+        if (Number.isNaN(val) || val < 0) {
+          status.textContent = "Не вдалося чітко зчитати показник — введіть вручну.";
+          return;
+        }
+        document.getElementById("readingInput").value = val;
+        status.textContent = `Розпізнано показник: ${val}. Перевірте та натисніть «Зберегти в таблицю».`;
+      } catch (err) {
+        status.textContent = "Помилка запиту: " + err.message;
+      }
+    });
+
+    async function fetchRowsFromSheet() {
+      const status = document.getElementById("status");
+      try {
+        const res = await fetch(APPS_SCRIPT_URL);
+        const data = await res.json();
+        rowsCache = (data.rows || [])
+          .map(r => ({
+            id: String(r.id),
+            dt: normalizeDt(r.dt),
+            reading: Number(r.reading)
+          }))
+          .filter(r => r.dt && !Number.isNaN(r.reading))
+          .sort((a, b) => new Date(a.dt) - new Date(b.dt));
+        render();
+      } catch (err) {
+        status.textContent = "Не вдалося завантажити дані з Google Таблиці: " + err.message;
+      }
+    }
+
+    document.getElementById("addBtn").addEventListener("click", async () => {
+      const dt = document.getElementById("dtInput").value;
+      const reading = parseFloat(document.getElementById("readingInput").value);
+      const status = document.getElementById("status");
+      if (!dt || Number.isNaN(reading)) {
+        alert("Вкажіть дату/час і коректний показник.");
+        return;
+      }
+      status.textContent = "Зберігаю в Google Таблицю...";
+      try {
+        const record = { id: crypto.randomUUID(), dt, reading };
+        await fetch(APPS_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "add", ...record }),
+        });
+        document.getElementById("readingInput").value = "";
+        status.textContent = "Замір збережено в Google Таблицю.";
+        await fetchRowsFromSheet();
+      } catch (err) {
+        status.textContent = "Помилка збереження: " + err.message;
+      }
+    });
+
+    async function deleteRow(id) {
+      const status = document.getElementById("status");
+      status.textContent = "Видаляю запис...";
+      try {
+        await fetch(APPS_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "delete", id }),
+        });
+        status.textContent = "Запис видалено.";
+        await fetchRowsFromSheet();
+      } catch (err) {
+        status.textContent = "Помилка видалення: " + err.message;
+      }
+    }
+
+    function render() {
+      const rows = rowsCache;
+      const tbody = document.getElementById("tableBody");
+      tbody.innerHTML = "";
+
+      let totalMonth = 0;
+      const now = new Date();
+      const curMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      let lastPerHour = null;
+
+      rows.forEach((r, idx) => {
+        let diff = null, hours = null, perHour = null, perDay = null;
+        if (idx > 0) {
+          const prev = rows[idx - 1];
+          diff = r.reading - prev.reading;
+          hours = (new Date(r.dt) - new Date(prev.dt)) / 3600000;
+          if (hours > 0 && diff >= 0) {
+            perHour = diff / hours;
+            perDay = perHour * 24;
+            lastPerHour = perHour;
+          }
+          if (r.dt.startsWith(curMonth) && diff >= 0) {
+            totalMonth += diff;
+          }
+        }
+
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${r.dt.replace("T", " ")}</td>
+          <td><b>${r.reading.toFixed(3)}</b></td>
+          <td>${diff !== null ? diff.toFixed(3) : "—"}</td>
+          <td>${hours !== null ? hours.toFixed(1) : "—"}</td>
+          <td>${perHour !== null ? perHour.toFixed(3) : "—"}</td>
+          <td>${perDay !== null ? perDay.toFixed(2) : "—"}</td>
+          <td><button class="secondary" onclick="deleteRow('${r.id}')">✕</button></td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      const lastPerDay = lastPerHour !== null ? (lastPerHour * 24).toFixed(2) : "—";
+      document.getElementById("statsBox").innerHTML = `
+        <div class="stat-box"><div>Замірів у базі</div><div class="stat-val">${rows.length}</div></div>
+        <div class="stat-box"><div>Витрата / год (ост.)</div><div class="stat-val">${lastPerHour !== null ? lastPerHour.toFixed(3) : "—"}</div></div>
+        <div class="stat-box"><div>Прогноз / доба</div><div class="stat-val">${lastPerDay}</div></div>
+        <div class="stat-box"><div>За поточний місяць</div><div class="stat-val">${totalMonth.toFixed(2)} м³</div></div>
+      `;
+    }
+
+    document.getElementById("exportBtn").addEventListener("click", () => {
+      const csv = ["datetime,reading_m3", ...rowsCache.map(r => `${r.dt},${r.reading}`)].join("\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "gas_meter.csv";
+      a.click();
+    });
+
+    fetchRowsFromSheet();
+  </script>
+</body>
+
+</html>
