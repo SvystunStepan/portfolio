@@ -56,6 +56,11 @@
       font-weight: 600;
     }
 
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
     button.secondary {
       background: #e2e8f0;
       color: #1e293b;
@@ -153,7 +158,6 @@
   </div>
 
   <script>
-    const GEMINI_API_KEY = "AQ.Ab8RN6IJLAr4ZnHa7RfyM473wthtlEJ_pGI8GKTf00d8BeniXw";
     const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxfTjTYVUfdCYzqfSpMtB5UB23i9E6b-xzXfKbDSSz14okzryQ05MJqmsemB23jvn9s/exec";
     let currentBase64 = null;
     let currentMime = "image/jpeg";
@@ -213,40 +217,55 @@
       reader.readAsDataURL(file);
     });
 
-    document.getElementById("recognizeBtn").addEventListener("click", async () => {
+    const recognizeBtn = document.getElementById("recognizeBtn");
+    recognizeBtn.addEventListener("click", async () => {
       if (!currentBase64) {
         alert("Спочатку оберіть фото лічильника.");
         return;
       }
+
       const status = document.getElementById("status");
-      status.textContent = "Розпізнаю показник...";
+      const originalText = recognizeBtn.textContent;
+      recognizeBtn.disabled = true;
+      recognizeBtn.textContent = "Розпізнаю...";
+      status.textContent = "Надсилаю фото на розпізнавання...";
+
       try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{
-                parts: [
-                  { inline_data: { mime_type: currentMime, data: currentBase64 } },
-                  { text: "Зчитай показник газового лічильника в кубометрах (цілу і дробову частини). Поверни ТІЛЬКИ одне число через крапку, наприклад 1452.38. Якщо не видно — поверни -1." }
-                ]
-              }]
-            })
-          }
-        );
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim().replace(",", ".") || "";
-        const val = parseFloat(text);
+        const res = await fetch(APPS_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            action: "recognize",
+            imageBase64: currentBase64,
+            mimeType: currentMime
+          })
+        });
+
+        const rawText = await res.text();
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch (_) {
+          throw new Error("Некоректна відповідь сервера: " + rawText.slice(0, 200));
+        }
+
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || ("HTTP " + res.status));
+        }
+
+        const val = Number(data.value);
         if (Number.isNaN(val) || val < 0) {
           status.textContent = "Не вдалося чітко зчитати показник — введіть вручну.";
           return;
         }
+
         document.getElementById("readingInput").value = val;
         status.textContent = `Розпізнано показник: ${val}. Перевірте та натисніть «Зберегти в таблицю».`;
       } catch (err) {
-        status.textContent = "Помилка запиту: " + err.message;
+        status.textContent = "Помилка розпізнавання: " + err.message;
+      } finally {
+        recognizeBtn.disabled = false;
+        recognizeBtn.textContent = originalText;
       }
     });
 
